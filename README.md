@@ -2,7 +2,7 @@
 
 ## Transformation DevOps d'AssurDirect
 
-**Groupe :** [Prénom NOM] – [Prénom NOM] – [Prénom NOM si trinôme]  
+**Groupe :** Maxence BOGLIOLI– [Prénom NOM] – [Prénom NOM si trinôme]  
 **Date :** 7 décembre 2026  
 **Solution retenue :** GitLab CI/CD, Docker, AWS ECR et AWS ECS.
 
