@@ -1,0 +1,8 @@
+target/
+.m2/
+.env
+*.env
+*-report.json
+trivy-dependencies.json
+.idea/
+.vscode/

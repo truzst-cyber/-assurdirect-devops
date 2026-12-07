@@ -1,0 +1,258 @@
+# TD1 INFAL198 — AssurDirect
+# Contrôles sur les MR et main ; livraison uniquement sur main.
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+    - when: never
+
+stages:
+  - build
+  - verify
+  - publish
+  - staging
+  - production
+
+variables:
+  MAVEN_OPTS: '-Dmaven.repo.local=.m2/repository'
+  AWS_DEFAULT_REGION: 'eu-west-3'
+  ECR_REPOSITORY: 'portail-backend'
+  AWS_PAGER: ''
+
+default:
+  interruptible: true
+
+.maven:
+  image: maven:3.9-eclipse-temurin-17
+  cache:
+    key: maven-java17
+    paths:
+      - .m2/repository/
+    policy: pull-push
+
+.main_only:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+    - when: never
+
+# Le jeton OIDC permet à AWS CLI d'obtenir des identifiants STS temporaires.
+.aws:
+  id_tokens:
+    AWS_OIDC_TOKEN:
+      aud: sts.amazonaws.com
+  interruptible: false
+  before_script:
+    - apk add --no-cache aws-cli jq curl
+    - umask 077
+    - export AWS_WEB_IDENTITY_TOKEN_FILE="$(mktemp)"
+    - trap 'rm -f "$AWS_WEB_IDENTITY_TOKEN_FILE"' EXIT
+    - printf '%s' "$AWS_OIDC_TOKEN" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+    - unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+    - export AWS_ROLE_SESSION_NAME="gitlab-${CI_PROJECT_ID}-${CI_JOB_ID}"
+    - aws sts get-caller-identity
+
+build_app:
+  extends: .maven
+  stage: build
+  needs: []
+  script:
+    - mvn -B clean package -DskipTests
+    - |
+      set -- target/*.jar
+      test "$#" -eq 1 && test -f "$1" || { echo 'Un seul JAR exécutable est attendu'; exit 1; }
+      if [ "$1" != target/app.jar ]; then cp "$1" target/app.jar; fi
+  artifacts:
+    paths:
+      - target/app.jar
+    expire_in: 7 days
+
+unit_tests:
+  extends: .maven
+  stage: verify
+  needs: []
+  script:
+    - mvn -B clean test -DfailIfNoTests=true
+  artifacts:
+    when: always
+    reports:
+      junit: target/surefire-reports/TEST-*.xml
+    paths:
+      - target/surefire-reports/
+    expire_in: 7 days
+
+integration_tests:
+  extends: .maven
+  stage: verify
+  needs: []
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+  variables:
+    FF_NETWORK_PER_BUILD: 'true'
+    POSTGRES_DB: 'assurdirect_test'
+    POSTGRES_USER: 'ci_user'
+    POSTGRES_HOST_AUTH_METHOD: 'trust'
+    SPRING_DATASOURCE_URL: 'jdbc:postgresql://postgres:5432/assurdirect_test'
+    SPRING_DATASOURCE_USERNAME: 'ci_user'
+    SPRING_DATASOURCE_PASSWORD: ''
+    SPRING_PROFILES_ACTIVE: 'test'
+  script:
+    - apt-get update -qq && apt-get install -y --no-install-recommends postgresql-client
+    - |
+      for i in $(seq 1 30); do
+        if psql -h postgres -U ci_user -d assurdirect_test -w -c 'SELECT 1' >/dev/null 2>&1; then break; fi
+        if [ "$i" = 30 ]; then echo 'PostgreSQL indisponible'; exit 1; fi
+        sleep 2
+      done
+    - mvn -B clean test-compile org.apache.maven.plugins:maven-failsafe-plugin:3.5.4:integration-test org.apache.maven.plugins:maven-failsafe-plugin:3.5.4:verify -DfailIfNoTests=true
+  artifacts:
+    when: always
+    reports:
+      junit: target/failsafe-reports/TEST-*.xml
+    paths:
+      - target/failsafe-reports/
+    expire_in: 7 days
+
+code_quality:
+  extends: .maven
+  stage: verify
+  needs: []
+  script:
+    - mvn -B org.apache.maven.plugins:maven-pmd-plugin:3.26.0:check
+  artifacts:
+    when: always
+    paths:
+      - target/pmd.xml
+    expire_in: 7 days
+
+sast:
+  stage: verify
+  needs: []
+  image:
+    name: semgrep/semgrep:1.99.0
+    entrypoint: ['']
+  script:
+    - semgrep scan --config p/java --error --strict --metrics off --json --output semgrep-report.json .
+  artifacts:
+    when: always
+    paths:
+      - semgrep-report.json
+    expire_in: 7 days
+
+secret_detection:
+  stage: verify
+  needs: []
+  image:
+    name: ghcr.io/gitleaks/gitleaks:v8.24.2
+    entrypoint: ['']
+  variables:
+    GIT_DEPTH: '0'
+  script:
+    - gitleaks git --redact=100 --report-format json --report-path gitleaks-report.json .
+  artifacts:
+    when: always
+    paths:
+      - gitleaks-report.json
+    expire_in: 7 days
+
+sca_dependencies:
+  stage: verify
+  image:
+    name: aquasec/trivy:0.69.3
+    entrypoint: ['']
+  needs:
+    - job: build_app
+      artifacts: true
+  script:
+    - trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json --output trivy-dependencies.json .
+  artifacts:
+    when: always
+    paths:
+      - trivy-dependencies.json
+    expire_in: 7 days
+
+build_push_image:
+  extends: [.main_only, .aws]
+  stage: publish
+  image: docker:27.5.1-cli
+  services:
+    - name: docker:27.5.1-dind
+      alias: docker
+  variables:
+    AWS_ROLE_ARN: '$AWS_ROLE_ECR'
+    DOCKER_HOST: 'tcp://docker:2376'
+    DOCKER_TLS_CERTDIR: '/certs'
+    DOCKER_TLS_VERIFY: '1'
+    DOCKER_CERT_PATH: '/certs/client'
+  tags: [docker-privileged]
+  needs:
+    - job: build_app
+      artifacts: true
+    - job: unit_tests
+      artifacts: false
+    - job: integration_tests
+      artifacts: false
+    - job: code_quality
+      artifacts: false
+    - job: sast
+      artifacts: false
+    - job: secret_detection
+      artifacts: false
+    - job: sca_dependencies
+      artifacts: false
+  script:
+    - |
+      set -eu
+      : "${AWS_ACCOUNT_ID:?Variable AWS_ACCOUNT_ID manquante}"
+      REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+      # Un tag unique par exécution, compatible avec l'immuabilité ECR.
+      TAG="${CI_COMMIT_SHA}-${CI_JOB_ID}"
+      DOCKER_IMAGE="${REGISTRY}/${ECR_REPOSITORY}:${TAG}"
+      aws ecr get-login-password --region "$AWS_DEFAULT_REGION" > /tmp/ecr-password
+      docker login --username AWS --password-stdin "$REGISTRY" < /tmp/ecr-password
+      rm -f /tmp/ecr-password
+      docker build --pull --tag "$DOCKER_IMAGE" .
+      docker push "$DOCKER_IMAGE"
+      DIGEST=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=$TAG" --query 'imageDetails[0].imageDigest' --output text)
+      echo "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'
+      printf 'RELEASE_IMAGE=%s/%s@%s\n' "$REGISTRY" "$ECR_REPOSITORY" "$DIGEST" > release.env
+  artifacts:
+    reports:
+      dotenv: release.env
+    paths:
+      - release.env
+    expire_in: 30 days
+
+# Les paramètres ECS sont des variables GitLab à portée d'environnement.
+.deploy:
+  extends: .aws
+  image: alpine:3.22
+  script:
+    - sh ci/deploy-ecs.sh
+
+deploy_staging:
+  extends: [.deploy, .main_only]
+  stage: staging
+  needs:
+    - job: build_push_image
+      artifacts: true
+  environment:
+    name: staging
+  resource_group: staging
+
+deploy_production:
+  extends: .deploy
+  stage: production
+  needs:
+    - job: build_push_image
+      artifacts: true
+    - job: deploy_staging
+      artifacts: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      when: manual
+      allow_failure: false
+    - when: never
+  environment:
+    name: production
+  resource_group: production
